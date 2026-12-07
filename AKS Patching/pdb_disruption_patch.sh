@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Patch PDBs that currently have maxUnavailable=50% and disruptionsAllowed=0,
-# and provide deterministic rollback back to original maxUnavailable,
+# Patch PDBs that currently have maxUnavailable<100% and disruptionsAllowed=0
+# to maxUnavailable=100%, and provide deterministic rollback back to original maxUnavailable,
 # unhealthyPodEvictionPolicy, and Flux reconcile annotation values.
 #
 # Suggested prod usage:
@@ -38,7 +38,7 @@ Usage:
 
 Actions:
   prepare   Build target list + backup data in a run directory.
-  apply     Patch targets from run directory to spec.maxUnavailable=1,
+  apply     Patch targets from run directory to spec.maxUnavailable=100%,
             spec.unhealthyPodEvictionPolicy=AlwaysAllow, and
             metadata.annotations[kustomize.toolkit.fluxcd.io/reconcile]=disabled.
   revert    Restore original spec.maxUnavailable,
@@ -58,6 +58,9 @@ Notes:
     file instead of the cluster (offline testing; sweep then requires --dry-run).
   - Target filter is strict: status.disruptionsAllowed < 1 at prepare time,
     and spec.maxUnavailable is < 100% (numeric or percentage string).
+    Only prepare/status use this filter; revert uses the saved originals.
+  - apply allows all pods behind a target PDB to be evicted at once, so apps
+    can go fully down during a drain. Use on non-production clusters or with care.
   - Revert restores maxUnavailable, unhealthyPodEvictionPolicy,
     and annotation kustomize.toolkit.fluxcd.io/reconcile
     (for targets.jsonl and, if present, targets_sweep.jsonl).
@@ -298,37 +301,39 @@ apply_patch_targets() {
   : > "$success_file"
   : > "$failure_file"
 
-  local line ns name payload patch_out processed failed
+  local line ns name payload patch_out processed failed target
   processed=0
   failed=0
+  target="maxUnavailable=100%,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled"
   echo -e "RESULT\tNAMESPACE\tNAME\tTARGET\tAPI_RESPONSE"
   echo -e "RESULT\tNAMESPACE\tNAME\tTARGET\tAPI_RESPONSE" >> "$result_file"
   while IFS= read -r line; do
     ns=$(echo "$line" | jq -r '.namespace')
     name=$(echo "$line" | jq -r '.name')
-    payload='{"spec":{"maxUnavailable":1,"unhealthyPodEvictionPolicy":"AlwaysAllow"},"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}}}'
+    # "100%" must be a string; the number 100 would mean 100 pods
+    payload='{"spec":{"maxUnavailable":"100%","unhealthyPodEvictionPolicy":"AlwaysAllow"},"metadata":{"annotations":{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}}}'
     if [[ "$DRY_RUN" == "true" ]]; then
       if patch_out=$(kubectl patch pdb "$name" -n "$ns" --type merge -p "$payload" --dry-run=server 2>&1); then
         patch_out=$(single_line "$patch_out")
-        echo -e "OK\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out"
-        echo -e "OK\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out" >> "$result_file"
+        echo -e "OK\t$ns\t$name\t$target\t$patch_out"
+        echo -e "OK\t$ns\t$name\t$target\t$patch_out" >> "$result_file"
       else
         patch_out=$(single_line "$patch_out")
-        echo -e "ERROR\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out"
-        echo -e "ERROR\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out" >> "$result_file"
+        echo -e "ERROR\t$ns\t$name\t$target\t$patch_out"
+        echo -e "ERROR\t$ns\t$name\t$target\t$patch_out" >> "$result_file"
         echo "$line" >> "$failure_file"
         failed=$((failed + 1))
       fi
     else
       if patch_out=$(kubectl patch pdb "$name" -n "$ns" --type merge -p "$payload" 2>&1); then
         patch_out=$(single_line "$patch_out")
-        echo -e "OK\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out"
-        echo -e "OK\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out" >> "$result_file"
+        echo -e "OK\t$ns\t$name\t$target\t$patch_out"
+        echo -e "OK\t$ns\t$name\t$target\t$patch_out" >> "$result_file"
         echo "$line" >> "$success_file"
       else
         patch_out=$(single_line "$patch_out")
-        echo -e "ERROR\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out"
-        echo -e "ERROR\t$ns\t$name\tmaxUnavailable=1,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled\t$patch_out" >> "$result_file"
+        echo -e "ERROR\t$ns\t$name\t$target\t$patch_out"
+        echo -e "ERROR\t$ns\t$name\t$target\t$patch_out" >> "$result_file"
         echo "$line" >> "$failure_file"
         failed=$((failed + 1))
       fi
