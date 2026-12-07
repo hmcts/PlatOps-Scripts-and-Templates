@@ -19,6 +19,12 @@ set -euo pipefail
 # 4. Revert (restore original maxUnavailable, unhealthyPodEvictionPolicy,
 #    and Flux reconcile annotation):
 #    ./pdb_disruption_patch.sh revert --run-dir runs/20260626-161407 --context cft-demo-01-aks --yes
+#
+# During an upgrade, PDBs that were healthy at prepare time can become blockers
+# (one healthy pod left, 0 allowed disruptions). Detect and fix them with:
+#    ./pdb_disruption_patch.sh check --context cft-demo-01-aks
+#    ./pdb_disruption_patch.sh sweep --run-dir runs/20260626-161407 --context cft-demo-01-aks --yes
+# revert restores sweep targets as well as prepare targets.
 
 usage() {
   cat <<'EOF'
@@ -27,6 +33,8 @@ Usage:
   ./pdb_disruption_patch.sh apply --run-dir <dir> [--dry-run] [--yes] [--context <kube-context>] [--auto-revert-on-failure]
   ./pdb_disruption_patch.sh revert --run-dir <dir> [--yes] [--context <kube-context>]
   ./pdb_disruption_patch.sh status [--run-dir <dir>] [--context <kube-context>]
+  ./pdb_disruption_patch.sh check [--context <kube-context>]
+  ./pdb_disruption_patch.sh sweep --run-dir <dir> [--dry-run] [--yes] [--context <kube-context>]
 
 Actions:
   prepare   Build target list + backup data in a run directory.
@@ -36,12 +44,23 @@ Actions:
   revert    Restore original spec.maxUnavailable,
             spec.unhealthyPodEvictionPolicy, and Flux reconcile annotation from backup.
   status    Show current status for targets.
+  check     Read-only. List PDBs with disruptionsAllowed < 1 that still have
+            healthy pods (these block node drains even with AlwaysAllow).
+            Exits 1 if any are found.
+  sweep     Patch those blocking PDBs to spec.maxUnavailable=<expectedPods>,
+            unhealthyPodEvictionPolicy=AlwaysAllow and Flux reconcile=disabled.
+            Originals are saved to <run-dir>/targets_sweep.jsonl and restored
+            by revert. PDBs already in targets.jsonl keep their original
+            backup. PDBs using minAvailable are reported and skipped.
 
 Notes:
+  - Set PDB_JSON=<file> to make check/sweep read a saved `kubectl get pdb -A -o json`
+    file instead of the cluster (offline testing; sweep then requires --dry-run).
   - Target filter is strict: status.disruptionsAllowed < 1 at prepare time,
     and spec.maxUnavailable is < 100% (numeric or percentage string).
   - Revert restores maxUnavailable, unhealthyPodEvictionPolicy,
-    and annotation kustomize.toolkit.fluxcd.io/reconcile.
+    and annotation kustomize.toolkit.fluxcd.io/reconcile
+    (for targets.jsonl and, if present, targets_sweep.jsonl).
   - Non-dry-run apply/revert requires interactive confirmation unless --yes is set.
   - --context enforces current kube context to avoid wrong-cluster changes.
   - --auto-revert-on-failure (apply only) reverts successfully patched PDBs if any apply fails.
@@ -367,9 +386,18 @@ revert_targets() {
     exit 1
   fi
 
+  local sweep_file="$RUN_DIR/targets_sweep.jsonl"
+  local revert_list
+  revert_list=$(mktemp)
+  # Sweep entries first so targets.jsonl originals win on any overlap
+  if [[ -s "$sweep_file" ]]; then
+    cat "$sweep_file" >> "$revert_list"
+  fi
+  cat "$targets_file" >> "$revert_list"
+
   local count
-  count=$(wc -l < "$targets_file" | tr -d ' ')
-  echo "Reverting $count targets from $targets_file"
+  count=$(wc -l < "$revert_list" | tr -d ' ')
+  echo "Reverting $count targets from $RUN_DIR (targets.jsonl + targets_sweep.jsonl if present)"
   confirm_non_dry_run "revert" "$count" "$targets_file"
 
   local result_file failure_file
@@ -401,7 +429,8 @@ revert_targets() {
       failed=$((failed + 1))
     fi
     processed=$((processed + 1))
-  done < "$targets_file"
+  done < "$revert_list"
+  rm -f "$revert_list"
 
   echo "Revert complete"
   echo "Processed: $processed, Failed: $failed"
@@ -465,6 +494,141 @@ status_targets() {
   done < "$targets_file"
 }
 
+BLOCKER_FILTER='
+  .items[]
+  | select(.status.disruptionsAllowed < 1 and .status.currentHealthy > 0)
+  | {
+      namespace: .metadata.namespace,
+      name: .metadata.name,
+      currentHealthy: .status.currentHealthy,
+      expectedPods: .status.expectedPods,
+      origMaxUnavailable: .spec.maxUnavailable,
+      origMinAvailable: .spec.minAvailable,
+      origUnhealthyPodEvictionPolicy: (if (.spec | has("unhealthyPodEvictionPolicy")) then .spec.unhealthyPodEvictionPolicy else null end),
+      origFluxReconcileAnnotation: (.metadata.annotations["kustomize.toolkit.fluxcd.io/reconcile"] // null)
+    }
+'
+
+load_pdb_json() {
+  if [[ -n "${PDB_JSON:-}" ]]; then
+    cat "$PDB_JSON"
+  else
+    kubectl get pdb -A -o json
+  fi
+}
+
+find_blockers() {
+  load_pdb_json | jq -c "$BLOCKER_FILTER"
+}
+
+already_recorded() {
+  local file="$1" ns="$2" name="$3"
+  [[ -s "$file" ]] && jq -e --arg ns "$ns" --arg n "$name" 'select(.namespace == $ns and .name == $n)' "$file" >/dev/null
+}
+
+check_blockers() {
+  enforce_context_guard
+
+  local found
+  found=$(find_blockers)
+  if [[ -z "$found" ]]; then
+    echo "No blocking PDBs found"
+    return 0
+  fi
+
+  echo -e "NAMESPACE\tNAME\tHEALTHY\tEXPECTED\tMAX_UNAVAILABLE\tMIN_AVAILABLE"
+  echo "$found" | jq -r '[.namespace,.name,.currentHealthy,.expectedPods,(.origMaxUnavailable // "N/A"),(.origMinAvailable // "N/A")] | @tsv'
+  echo "Blocking PDBs: $(echo "$found" | wc -l | tr -d ' ')"
+  exit 1
+}
+
+sweep_blockers() {
+  enforce_context_guard
+
+  if [[ -z "$RUN_DIR" ]]; then
+    echo "--run-dir is required for sweep" >&2
+    exit 1
+  fi
+  if [[ -n "${PDB_JSON:-}" && "$DRY_RUN" != "true" ]]; then
+    echo "PDB_JSON is for offline testing only; use --dry-run with it" >&2
+    exit 1
+  fi
+
+  local main_file="$RUN_DIR/targets.jsonl"
+  local sweep_file="$RUN_DIR/targets_sweep.jsonl"
+  local blockers_file
+  blockers_file=$(mktemp)
+  find_blockers > "$blockers_file"
+
+  local count
+  count=$(wc -l < "$blockers_file" | tr -d ' ')
+  if [[ "$count" -eq 0 ]]; then
+    echo "No blocking PDBs found"
+    rm -f "$blockers_file"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "Dry-run sweep for $count blocking PDBs"
+  else
+    echo "Sweeping $count blocking PDBs"
+    mkdir -p "$RUN_DIR"
+    touch "$sweep_file"
+  fi
+  confirm_non_dry_run "sweep" "$count" "$blockers_file"
+
+  local line ns name expected payload patch_out target processed failed skipped
+  processed=0
+  failed=0
+  skipped=0
+  echo -e "RESULT\tNAMESPACE\tNAME\tTARGET\tAPI_RESPONSE"
+  while IFS= read -r line; do
+    ns=$(echo "$line" | jq -r '.namespace')
+    name=$(echo "$line" | jq -r '.name')
+    expected=$(echo "$line" | jq -r '.expectedPods')
+
+    if [[ "$(echo "$line" | jq -r '.origMaxUnavailable')" == "null" ]]; then
+      echo -e "SKIP\t$ns\t$name\tuses minAvailable; patch manually\t"
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    target="maxUnavailable=$expected,unhealthyPodEvictionPolicy=AlwaysAllow,fluxReconcile=disabled"
+    payload=$(jq -cn --argjson m "$expected" '{spec:{maxUnavailable:$m,unhealthyPodEvictionPolicy:"AlwaysAllow"},metadata:{annotations:{"kustomize.toolkit.fluxcd.io/reconcile":"disabled"}}}')
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+      if patch_out=$(kubectl patch pdb "$name" -n "$ns" --type merge -p "$payload" --dry-run=server 2>&1); then
+        echo -e "OK\t$ns\t$name\t$target\t$(single_line "$patch_out")"
+      else
+        echo -e "ERROR\t$ns\t$name\t$target\t$(single_line "$patch_out")"
+        failed=$((failed + 1))
+      fi
+    else
+      if patch_out=$(kubectl patch pdb "$name" -n "$ns" --type merge -p "$payload" 2>&1); then
+        echo -e "OK\t$ns\t$name\t$target\t$(single_line "$patch_out")"
+        # Keep the first captured originals: skip PDBs already recorded by prepare or an earlier sweep
+        if ! already_recorded "$main_file" "$ns" "$name" && ! already_recorded "$sweep_file" "$ns" "$name"; then
+          echo "$line" | jq -c '{namespace,name,origMaxUnavailable,origUnhealthyPodEvictionPolicy,origFluxReconcileAnnotation}' >> "$sweep_file"
+        fi
+      else
+        echo -e "ERROR\t$ns\t$name\t$target\t$(single_line "$patch_out")"
+        failed=$((failed + 1))
+      fi
+    fi
+    processed=$((processed + 1))
+  done < "$blockers_file"
+  rm -f "$blockers_file"
+
+  echo "Sweep complete"
+  echo "Processed: $processed, Failed: $failed, Skipped: $skipped"
+  if [[ "$DRY_RUN" != "true" ]]; then
+    echo "Sweep backup: $sweep_file"
+  fi
+  if [[ "$failed" -gt 0 ]]; then
+    exit 1
+  fi
+}
+
 case "$ACTION" in
   prepare)
     prepare
@@ -477,6 +641,12 @@ case "$ACTION" in
     ;;
   status)
     status_targets
+    ;;
+  check)
+    check_blockers
+    ;;
+  sweep)
+    sweep_blockers
     ;;
   *)
     echo "Unknown action: $ACTION" >&2
